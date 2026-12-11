@@ -1,10 +1,49 @@
 import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { buildProviders, TASK_PROFILES } from './providers.js';
 import { FailoverRouter } from './router.js';
 import { ResponseCache, UsageLogger } from './cache.js';
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
+
+/**
+ * Zero-dependency .env loader for local `npm start` runs.
+ * Reads key=value lines from DATA_DIR/gateway.env when DATA_DIR is set,
+ * otherwise from ./gateway.env in the working directory.
+ * Never overwrites variables that are already set (e.g. by systemd's
+ * EnvironmentFile, the shell, or a test harness). Skips blank lines and
+ * comments, strips surrounding quotes, and tolerates CRLF line endings.
+ * Missing file = no-op.
+ */
+export function loadEnvFile(env = process.env) {
+  const file = env.DATA_DIR
+    ? path.join(env.DATA_DIR, 'gateway.env')
+    : path.join(process.cwd(), 'gateway.env');
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return;
+  }
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.replace(/\r$/, '').trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let value = line.slice(eq + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (!(key in env)) env[key] = value;
+  }
+}
 
 function sendJson(res, status, data, extraHeaders = {}) {
   const payload = JSON.stringify(data);
@@ -47,13 +86,16 @@ function readJsonBody(req) {
 }
 
 export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {}) {
+  loadEnvFile(env);
   const providers = buildProviders(env);
   const timeoutMs = Number(env.UPSTREAM_TIMEOUT_MS || 25000);
+  const totalTimeoutMs = Number(env.FAILOVER_TOTAL_TIMEOUT_MS || 90000);
+  const maxAttempts = Number(env.FAILOVER_MAX_ATTEMPTS || 6);
   const defaultCacheTtlSec = Number(env.DEFAULT_CACHE_TTL_SEC ?? 300);
   const gatewayApiKey = (env.GATEWAY_API_KEY || '').trim();
   const dataDir = (env.DATA_DIR || '').trim();
 
-  const router = new FailoverRouter({ providers, timeoutMs, fetchImpl });
+  const router = new FailoverRouter({ providers, timeoutMs, fetchImpl, totalTimeoutMs, maxAttempts });
   const cache = new ResponseCache({ maxEntries: 500 });
   const usageLogger = new UsageLogger(dataDir);
   const startedAt = new Date().toISOString();
@@ -62,6 +104,20 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
     if (!gatewayApiKey) return true;
     const auth = req.headers.authorization || '';
     return auth === `Bearer ${gatewayApiKey}`;
+  }
+
+  // Record a failed upstream attempt so /status failed counts are real.
+  function recordFailure({ app, task, provider, model, error }) {
+    usageLogger.record({
+      app,
+      task,
+      provider: provider || 'unknown',
+      model: model || task,
+      cached: false,
+      ok: false,
+      latencyMs: 0,
+      error: String(error || 'upstream failed').slice(0, 200),
+    });
   }
 
   const server = http.createServer(async (req, res) => {
@@ -155,13 +211,25 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
           }
         }
 
-        const result = await router.complete({
-          model: task,
-          messages,
-          temperature: body.temperature,
-          maxTokens: body.maxTokens,
-          requireJson,
-        });
+        let result;
+        try {
+          result = await router.complete({
+            model: task,
+            messages,
+            temperature: body.temperature,
+            maxTokens: body.maxTokens,
+            requireJson,
+          });
+        } catch (err) {
+          recordFailure({
+            app,
+            task,
+            provider: err.attempts?.[err.attempts.length - 1]?.provider,
+            model: task,
+            error: err.message,
+          });
+          throw err;
+        }
 
         const responsePayload = {
           ok: true,
@@ -197,33 +265,164 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
       if (method === 'POST' && url.pathname === '/v1/chat/completions') {
         const body = await readJsonBody(req);
         const app = String(req.headers['x-app'] || body.user || 'openai-client').slice(0, 64);
+        const model = body.model || 'auto';
         if (!Array.isArray(body.messages) || body.messages.length === 0) {
           return sendJson(res, 400, {
             error: { message: 'messages must be a non-empty array', type: 'invalid_request_error' },
           });
         }
-        if (body.stream) {
-          return sendJson(res, 400, {
-            error: {
-              message: 'stream=true is not supported yet; use non-streaming requests',
-              type: 'invalid_request_error',
-            },
-          });
-        }
 
         const requireJson = body.response_format?.type === 'json_object';
-        const result = await router.complete({
-          model: body.model || 'auto',
+
+        // Streaming (SSE). Failover happens before the first chunk; once
+        // streaming has started the response belongs to that provider.
+        // Streaming responses are not cached.
+        if (body.stream) {
+          const completionId = `chatcmpl-${crypto.randomUUID().slice(0, 8)}`;
+          const created = Math.floor(Date.now() / 1000);
+          let started = false;
+          let streamModel = model;
+          let fullText = '';
+          let doneMeta = null;
+          try {
+            for await (const event of router.completeStream({
+              model,
+              messages: body.messages,
+              temperature: body.temperature,
+              maxTokens: body.max_tokens,
+              requireJson,
+              responseFormat: body.response_format || null,
+            })) {
+              if (event.type === 'chunk') {
+                if (!started) {
+                  started = true;
+                  res.writeHead(200, {
+                    'Content-Type': 'text/event-stream; charset=utf-8',
+                    'Cache-Control': 'no-cache',
+                    Connection: 'keep-alive',
+                  });
+                }
+                streamModel = event.model || streamModel;
+                fullText += event.text;
+                const chunk = {
+                  id: completionId,
+                  object: 'chat.completion.chunk',
+                  created,
+                  model: streamModel,
+                  choices: [{ index: 0, delta: { content: event.text }, finish_reason: null }],
+                };
+                res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+              } else if (event.type === 'done') {
+                doneMeta = event;
+                streamModel = event.model || streamModel;
+              }
+            }
+          } catch (err) {
+            if (!started) {
+              recordFailure({ app, task: model, provider: err.attempts?.[err.attempts.length - 1]?.provider, model, error: err.message });
+              const status = err.status || 503;
+              return sendJson(res, status, {
+                error: { message: err.message || 'All providers failed', type: 'server_error' },
+                ...(err.attempts ? { attempts: err.attempts } : {}),
+              });
+            }
+            // Mid-stream failure: the client already has partial output.
+            recordFailure({ app, task: model, provider: doneMeta?.provider, model: streamModel, error: err.message });
+            res.write(`data: ${JSON.stringify({ error: { message: err.message, type: 'server_error' } })}\n\n`);
+            return res.end();
+          }
+
+          if (!started) {
+            // Upstream returned nothing without throwing (should not happen).
+            recordFailure({ app, task: model, model, error: 'Upstream returned empty stream' });
+            return sendJson(res, 503, {
+              error: { message: 'Upstream returned empty stream', type: 'server_error' },
+            });
+          }
+
+          const finishChunk = {
+            id: completionId,
+            object: 'chat.completion.chunk',
+            created,
+            model: streamModel,
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          };
+          res.write(`data: ${JSON.stringify(finishChunk)}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+          usageLogger.record({
+            app,
+            task: model,
+            provider: doneMeta?.provider || 'unknown',
+            model: streamModel,
+            cached: false,
+            ok: true,
+            latencyMs: doneMeta?.latencyMs || 0,
+            usage: doneMeta?.usage || null,
+          });
+          return;
+        }
+
+        // Non-streaming: cache identical requests like /v1/complete.
+        const cacheKey = cache.makeKey({
+          task: model,
           messages: body.messages,
+          json: requireJson,
           temperature: body.temperature,
           maxTokens: body.max_tokens,
-          requireJson,
-          responseFormat: body.response_format || null,
         });
+
+        if (defaultCacheTtlSec > 0) {
+          const hit = cache.get(cacheKey);
+          if (hit) {
+            usageLogger.record({
+              app,
+              task: model,
+              provider: hit.x_gateway?.provider || 'unknown',
+              model: hit.x_gateway?.model || model,
+              cached: true,
+              ok: true,
+              latencyMs: 0,
+            });
+            return sendJson(
+              res,
+              200,
+              {
+                ...hit,
+                x_gateway: { ...hit.x_gateway, cached: true, latencyMs: 0 },
+              },
+              {
+                'X-Gateway-Provider': hit.x_gateway?.provider || '',
+                'X-Gateway-Model': hit.x_gateway?.model || '',
+              }
+            );
+          }
+        }
+
+        let result;
+        try {
+          result = await router.complete({
+            model,
+            messages: body.messages,
+            temperature: body.temperature,
+            maxTokens: body.max_tokens,
+            requireJson,
+            responseFormat: body.response_format || null,
+          });
+        } catch (err) {
+          recordFailure({
+            app,
+            task: model,
+            provider: err.attempts?.[err.attempts.length - 1]?.provider,
+            model,
+            error: err.message,
+          });
+          throw err;
+        }
 
         usageLogger.record({
           app,
-          task: body.model || 'auto',
+          task: model,
           provider: result.provider,
           model: result.model,
           cached: false,
@@ -232,18 +431,24 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
           usage: result.usage,
         });
 
+        const responsePayload = {
+          ...result.raw,
+          x_gateway: {
+            provider: result.provider,
+            model: result.model,
+            attempts: result.attempts,
+            latencyMs: result.latencyMs,
+          },
+        };
+
+        if (defaultCacheTtlSec > 0) {
+          cache.set(cacheKey, responsePayload, defaultCacheTtlSec);
+        }
+
         return sendJson(
           res,
           200,
-          {
-            ...result.raw,
-            x_gateway: {
-              provider: result.provider,
-              model: result.model,
-              attempts: result.attempts,
-              latencyMs: result.latencyMs,
-            },
-          },
+          responsePayload,
           {
             'X-Gateway-Provider': result.provider,
             'X-Gateway-Model': result.model,
