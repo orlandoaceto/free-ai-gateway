@@ -1,0 +1,15 @@
+{
+  "name": "free-ai-gateway",
+  "version": "1.0.0",
+  "description": "Zero-dependency, self-hosted free-tier AI failover gateway",
+  "license": "MIT",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

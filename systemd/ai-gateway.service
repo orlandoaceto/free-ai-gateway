@@ -1,0 +1,17 @@
+[Unit]
+Description=free-ai-gateway - local free-tier LLM failover router
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/node %h/ai-gateway/src/server.js
+Environment=PORT=3400
+Environment=HOST=127.0.0.1
+Environment=DATA_DIR=%h/ai-gateway-data
+Environment=NODE_ENV=production
+EnvironmentFile=-%h/ai-gateway-data/gateway.env
+Restart=always
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target
