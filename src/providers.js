@@ -1,6 +1,6 @@
 /**
  * Verified free-tier OpenAI-compatible provider registry & task routing profiles.
- * Last verified against RitOnchain/awesome-free-ai-apis (2026-12-10).
+ * Last verified against RitOnchain/awesome-free-ai-apis (2026-12-10); Kilo + Requesty routes verified live 2026-12-11 (see README).
  *
  * Keyed providers are tried first (higher limits & reliability).
  * Keyless providers act as automatic zero-setup fallbacks when ENABLE_KEYLESS_PROVIDERS !== 'false'.
@@ -158,7 +158,7 @@ export const TASK_PROFILES = {
     { provider: 'gemini', model: 'gemini-3-flash-preview' },
     { provider: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' },
     { provider: 'nvidia', model: 'minimaxai/minimax-m3.1-flash' },
-    { provider: 'requesty', model: 'nvidia/nemotron-3-ultra-550b-a55b' },
+    { provider: 'requesty', model: 'google/gemma-4-31b-it' },
     { provider: 'z_ai', model: 'glm-4.5-flash' },
     { provider: 'z_ai', model: 'glm-4.7-flash' },
     { provider: 'openrouter', model: 'google/gemma-4-26b-a4b-it:free' },
@@ -168,7 +168,6 @@ export const TASK_PROFILES = {
     { provider: 'ovh', model: 'Meta-Llama-3_3-70B-Instruct' },
     { provider: 'ovh', model: 'gemma-4-26b-a4b' },
     { provider: 'ovh', model: 'gpt-oss-20b' },
-    { provider: 'kilo', model: 'baidu/ernie-5.5-flash-preview:free' },
     { provider: 'kilo', model: 'kilo-auto/free' },
     { provider: 'blockrun', model: 'poolside/laguna-xs-2.1' },
   ],
@@ -179,7 +178,7 @@ export const TASK_PROFILES = {
     { provider: 'gemini', model: 'gemini-3.8-flash' },
     { provider: 'gemini', model: 'gemini-3.5-flash' },
     { provider: 'nvidia', model: 'mistralai/mistral-large-4-1t-a52b' },
-    { provider: 'requesty', model: 'nvidia/nemotron-3-ultra-550b-a55b' },
+    { provider: 'requesty', model: 'google/gemma-4-31b-it' },
     { provider: 'z_ai', model: 'glm-4.7-flash' },
     { provider: 'z_ai', model: 'glm-4.5-flash' },
     { provider: 'nvidia', model: 'stepfun-ai/step-5-preview' },
@@ -213,7 +212,6 @@ export const TASK_PROFILES = {
     { provider: 'ovh', model: 'Meta-Llama-3_3-70B-Instruct' },
     { provider: 'ovh', model: 'gemma-4-26b-a4b' },
     { provider: 'ovh', model: 'gpt-oss-20b' },
-    { provider: 'kilo', model: 'baidu/ernie-5.5-flash-preview:free' },
     { provider: 'kilo', model: 'kilo-auto/free' },
     { provider: 'ovh', model: 'Qwen3.8-27B' },
     { provider: 'blockrun', model: 'nvidia/nemotron-3-super-120b' },
@@ -223,7 +221,7 @@ export const TASK_PROFILES = {
   long: [
     { provider: 'gemini', model: 'gemini-3.8-flash' },
     { provider: 'gemini', model: 'gemini-3.5-flash' },
-    { provider: 'requesty', model: 'nvidia/nemotron-3-ultra-550b-a55b' },
+    { provider: 'requesty', model: 'google/gemma-4-31b-it' },
     { provider: 'openrouter', model: 'nvidia/nemotron-3.5-lightning:free' },
     { provider: 'vercel', model: 'nvidia/nemotron-3.5-lightning-free' },
     { provider: 'aihubmix', model: 'coding-glm-5.3-flash-free' },

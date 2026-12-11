@@ -64,7 +64,38 @@ function parseRetryAfterMs(headers, bodyText) {
   return 60 * 1000; // 60s default on per-minute 429
 }
 
-function buildUpstreamRequest(provider, route, { messages, temperature, maxTokens, requireJson, responseFormat, stream }) {
+/**
+ * Validates OpenAI-compatible parameters from a client request and returns
+ * only the safe ones. Invalid values are dropped, never crash the request.
+ * Unknown parameters are ignored (the gateway is not a generic proxy).
+ */
+export function sanitizeExtra(input = {}) {
+  const extra = {};
+  if (typeof input !== 'object' || input === null) return extra;
+  const num = (v, min, max) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= min && n <= max ? n : undefined;
+  };
+  const topP = num(input.top_p, 0, 1);
+  if (topP !== undefined) extra.top_p = topP;
+  if (typeof input.stop === 'string' && input.stop) extra.stop = input.stop;
+  if (Array.isArray(input.stop) && input.stop.every((x) => typeof x === 'string')) extra.stop = input.stop;
+  const pp = num(input.presence_penalty, -2, 2);
+  if (pp !== undefined) extra.presence_penalty = pp;
+  const fp = num(input.frequency_penalty, -2, 2);
+  if (fp !== undefined) extra.frequency_penalty = fp;
+  if (Number.isInteger(input.seed)) extra.seed = input.seed;
+  if (input.logprobs === true) extra.logprobs = true;
+  const tlp = num(input.top_logprobs, 0, 20);
+  if (tlp !== undefined && extra.logprobs) extra.top_logprobs = Math.floor(tlp);
+  if (Array.isArray(input.tools) && input.tools.length > 0) extra.tools = input.tools;
+  if (typeof input.tool_choice === 'string' || (typeof input.tool_choice === 'object' && input.tool_choice !== null)) {
+    extra.tool_choice = input.tool_choice;
+  }
+  return extra;
+}
+
+function buildUpstreamRequest(provider, route, { messages, temperature, maxTokens, requireJson, responseFormat, stream, extra = {} }) {
   const headers = {
     'Content-Type': 'application/json',
     ...(provider.extraHeaders || {}),
@@ -76,6 +107,7 @@ function buildUpstreamRequest(provider, route, { messages, temperature, maxToken
   const body = {
     model: route.model,
     messages,
+    ...extra,
   };
   if (temperature !== undefined && temperature !== null) body.temperature = temperature;
   if (maxTokens !== undefined && maxTokens !== null) body.max_tokens = maxTokens;
@@ -181,7 +213,7 @@ export class FailoverRouter {
     return readyRoutes.length > 0 ? readyRoutes : allRoutes;
   }
 
-  async _callRoute(route, { messages, temperature, maxTokens, requireJson, responseFormat }) {
+  async _callRoute(route, { messages, temperature, maxTokens, requireJson, responseFormat, extra = {} }) {
     const provider = this.providers[route.provider];
     const url = `${provider.baseUrl.replace(/\/+$/, '')}/chat/completions`;
     const { headers, body } = buildUpstreamRequest(provider, route, {
@@ -190,6 +222,7 @@ export class FailoverRouter {
       maxTokens,
       requireJson,
       responseFormat,
+      extra,
     });
 
     const controller = new AbortController();
@@ -221,14 +254,17 @@ export class FailoverRouter {
         throw err;
       }
 
-      const content = parsed?.choices?.[0]?.message?.content;
-      if (typeof content !== 'string' || content.trim() === '') {
+      const message = parsed?.choices?.[0]?.message;
+      const content = message?.content;
+      const toolCalls = message?.tool_calls;
+      // A tool-calling reply legitimately has no text content.
+      if ((typeof content !== 'string' || content.trim() === '') && !Array.isArray(toolCalls)) {
         const err = new Error('Upstream returned empty message content');
         err.status = 502;
         throw err;
       }
 
-      return { raw: parsed, text: content };
+      return { raw: parsed, text: typeof content === 'string' ? content : '', toolCalls: toolCalls || null };
     } finally {
       clearTimeout(timer);
     }
@@ -242,7 +278,7 @@ export class FailoverRouter {
    * Falls back to a single non-streaming call when the fetch implementation
    * has no readable body (e.g. test mocks), yielding the whole reply as one chunk.
    */
-  async *_streamRoute(route, { messages, temperature, maxTokens, requireJson, responseFormat }) {
+  async *_streamRoute(route, { messages, temperature, maxTokens, requireJson, responseFormat, extra = {} }) {
     const provider = this.providers[route.provider];
     const url = `${provider.baseUrl.replace(/\/+$/, '')}/chat/completions`;
     const { headers, body } = buildUpstreamRequest(provider, route, {
@@ -252,6 +288,7 @@ export class FailoverRouter {
       requireJson,
       responseFormat,
       stream: true,
+      extra,
     });
 
     const controller = new AbortController();
@@ -277,6 +314,7 @@ export class FailoverRouter {
       let fullText = '';
       let usage = null;
       let model = route.model;
+      const toolCalls = [];
 
       const handleSseEvent = function* (eventText) {
         for (const line of eventText.split('\n')) {
@@ -292,10 +330,20 @@ export class FailoverRouter {
           }
           if (parsed.model) model = parsed.model;
           if (parsed.usage) usage = parsed.usage;
-          const delta = parsed?.choices?.[0]?.delta?.content ?? parsed?.choices?.[0]?.message?.content ?? '';
-          if (typeof delta === 'string' && delta) {
-            fullText += delta;
-            yield { type: 'chunk', text: delta, model };
+          const delta = parsed?.choices?.[0]?.delta ?? parsed?.choices?.[0]?.message ?? {};
+          if (Array.isArray(delta.tool_calls)) {
+            for (const tc of delta.tool_calls) {
+              const idx = tc.index ?? 0;
+              toolCalls[idx] = toolCalls[idx] || { id: tc.id, type: 'function', function: { name: '', arguments: '' } };
+              if (tc.id) toolCalls[idx].id = tc.id;
+              if (tc.function?.name) toolCalls[idx].function.name += tc.function.name;
+              if (tc.function?.arguments) toolCalls[idx].function.arguments += tc.function.arguments;
+            }
+          }
+          const text = delta.content ?? '';
+          if (typeof text === 'string' && text) {
+            fullText += text;
+            yield { type: 'chunk', text, model };
           }
         }
       };
@@ -324,25 +372,27 @@ export class FailoverRouter {
           err.status = 502;
           throw err;
         }
-        const content = parsed?.choices?.[0]?.message?.content;
-        if (typeof content !== 'string' || content.trim() === '') {
+        const message = parsed?.choices?.[0]?.message;
+        const content = message?.content;
+        if ((typeof content !== 'string' || content.trim() === '') && !Array.isArray(message?.tool_calls)) {
           const err = new Error('Upstream returned empty message content');
           err.status = 502;
           throw err;
         }
-        fullText = content;
+        if (Array.isArray(message?.tool_calls)) toolCalls.push(...message.tool_calls);
+        fullText = typeof content === 'string' ? content : '';
         usage = parsed.usage || null;
         model = parsed.model || route.model;
-        yield { type: 'chunk', text: content, model };
+        if (fullText) yield { type: 'chunk', text: fullText, model };
       }
 
-      if (!fullText) {
+      if (!fullText && toolCalls.length === 0) {
         const err = new Error('Upstream returned empty stream');
         err.status = 502;
         throw err;
       }
 
-      yield { type: 'done', provider: route.provider, model, text: fullText, usage };
+      yield { type: 'done', provider: route.provider, model, text: fullText, usage, toolCalls: toolCalls.length > 0 ? toolCalls : null };
     } finally {
       clearTimeout(timer);
     }
@@ -355,6 +405,7 @@ export class FailoverRouter {
     maxTokens,
     requireJson = false,
     responseFormat = null,
+    extra = {},
   }) {
     const orderedRoutes = this._orderedRoutes(model);
     if (orderedRoutes.length === 0) {
@@ -380,6 +431,7 @@ export class FailoverRouter {
           maxTokens,
           requireJson,
           responseFormat,
+          extra,
         });
 
         let jsonData = null;
@@ -395,6 +447,7 @@ export class FailoverRouter {
           requestedModel: route.model,
           text: result.text,
           data: jsonData,
+          toolCalls: result.toolCalls || null,
           raw: result.raw,
           usage: result.raw?.usage || null,
           latencyMs: Date.now() - startedAt,
@@ -425,6 +478,7 @@ export class FailoverRouter {
     maxTokens,
     requireJson = false,
     responseFormat = null,
+    extra = {},
   }) {
     const orderedRoutes = this._orderedRoutes(model);
     if (orderedRoutes.length === 0) {
@@ -450,6 +504,7 @@ export class FailoverRouter {
           maxTokens,
           requireJson,
           responseFormat,
+          extra,
         })[Symbol.asyncIterator]();
         // Peek at the first chunk: if the route fails before producing
         // anything, we can still fail over. Once a chunk exists, the

@@ -38,7 +38,10 @@ async function checkOne(provider, route) {
       body: JSON.stringify({
         model: route.model,
         messages: [{ role: 'user', content: 'Say ok' }],
-        max_tokens: 5,
+        // 100, not 5: reasoning models spend their first tokens thinking
+        // (e.g. 26 reasoning tokens for a "Say ok" reply), so a 5-token
+        // probe returns empty content even when the provider works.
+        max_tokens: 100,
       }),
       signal: controller.signal,
     });
@@ -52,9 +55,20 @@ async function checkOne(provider, route) {
     } catch {
       return { status: 'failed', ms: Date.now() - started, error: 'non-JSON response' };
     }
-    const content = parsed?.choices?.[0]?.message?.content;
+    const message = parsed?.choices?.[0]?.message;
+    const content = message?.content;
     if (typeof content !== 'string' || !content.trim()) {
-      return { status: 'failed', ms: Date.now() - started, error: 'empty message content' };
+      const reasoningTokens =
+        parsed?.usage?.completion_tokens_details?.reasoning_tokens ??
+        parsed?.usage?.reasoning_tokens;
+      const reasoning = typeof message?.reasoning_content === 'string' && message.reasoning_content.trim()
+        ? `, reasoning_content=${JSON.stringify(message.reasoning_content.slice(0, 60))}`
+        : '';
+      return {
+        status: 'failed',
+        ms: Date.now() - started,
+        error: `empty message content${reasoningTokens !== undefined ? `, reasoning_tokens=${reasoningTokens}` : ''}${reasoning}`,
+      };
     }
     return { status: 'ok', ms: Date.now() - started, error: '' };
   } catch (err) {

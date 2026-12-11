@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { buildProviders, TASK_PROFILES } from './providers.js';
-import { FailoverRouter } from './router.js';
+import { FailoverRouter, sanitizeExtra } from './router.js';
 import { ResponseCache, UsageLogger } from './cache.js';
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
@@ -85,6 +85,42 @@ function readJsonBody(req) {
   });
 }
 
+
+// Self-contained status dashboard (GET /). No external assets: it fetches
+// /status from the same origin and renders providers, cache and usage.
+const DASHBOARD_HTML = `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>free-ai-gateway</title>
+<style>body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#222}
+h1{font-size:1.4rem}h2{font-size:1.1rem;margin-top:1.5rem}table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ccc;padding:.35rem .5rem;text-align:left;font-size:.9rem}
+th{background:#f0f0f0}.ok{color:green}.bad{color:#b00}.muted{color:#666;font-size:.85rem}
+#err{color:#b00}</style></head>
+<body><h1>free-ai-gateway</h1><p class="muted" id="meta">Loading…</p><p id="err"></p>
+<h2>Providers</h2><table id="providers"><thead><tr><th>Provider</th><th>Enabled</th><th>OK</th><th>Rate-limited</th><th>Errors</th><th>Cooldowns</th></tr></thead><tbody></tbody></table>
+<h2>Cache</h2><p id="cache"></p>
+<h2>Usage by app</h2><table id="usage"><thead><tr><th>App</th><th>Requests</th><th>Cached</th><th>Failed</th><th>Prompt tokens</th><th>Completion tokens</th></tr></thead><tbody></tbody></table>
+<p class="muted">Daily limit: <span id="limit"></span> · Auto-refreshes every 10s. <a href="/status">/status JSON</a></p>
+<script>
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function load() {
+  try {
+    const key = new URLSearchParams(location.search).get('key');
+    const res = await fetch('/status', key ? { headers: { Authorization: 'Bearer ' + key } } : {});
+    if (!res.ok) { document.getElementById('err').textContent = 'Status returned HTTP ' + res.status + ' — add ?key=YOUR_GATEWAY_API_KEY to the URL if a key is set.'; return; }
+    const d = await res.json();
+    document.getElementById('meta').textContent = 'Uptime ' + d.uptimeSec + 's · started ' + esc(d.startedAt) + ' · profiles: ' + esc(d.profiles.join(', '));
+    document.getElementById('cache').textContent = d.cache.entries + ' entries · ' + d.cache.hits + ' hits · ' + d.cache.misses + ' misses · hit rate ' + d.cache.hitRate;
+    document.getElementById('limit').textContent = d.perAppDailyLimit > 0 ? d.perAppDailyLimit + ' upstream calls/app/day' : 'off (unlimited)';
+    document.querySelector('#providers tbody').innerHTML = d.providers.map((p) =>
+      '<tr><td>' + esc(p.id) + '</td><td class="' + (p.enabled ? 'ok' : 'bad') + '">' + (p.enabled ? 'yes' : 'no') + '</td><td>' + p.stats.ok + '</td><td>' + p.stats.rateLimited + '</td><td>' + p.stats.errors + '</td><td>' + esc(p.cooldowns.map((c) => c.model + ' (' + c.retryInSec + 's)').join(', ')) + '</td></tr>').join('');
+    document.querySelector('#usage tbody').innerHTML = Object.entries(d.usageByApp).map(([app, u]) =>
+      '<tr><td>' + esc(app) + '</td><td>' + u.requests + '</td><td>' + u.cached + '</td><td>' + u.failed + '</td><td>' + u.promptTokens + '</td><td>' + u.completionTokens + '</td></tr>').join('') || '<tr><td colspan="6">No usage yet</td></tr>';
+  } catch (e) { document.getElementById('err').textContent = 'Could not load /status: ' + e.message; }
+}
+load(); setInterval(load, 10000);
+</script></body></html>`;
+
 export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {}) {
   loadEnvFile(env);
   const providers = buildProviders(env);
@@ -100,10 +136,34 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
   const usageLogger = new UsageLogger(dataDir);
   const startedAt = new Date().toISOString();
 
-  function checkAuth(req) {
+  // Opt-in per-app daily limit (PER_APP_DAILY_LIMIT, 0 = off/unlimited).
+  // Counts only non-cached upstream calls, per app, per UTC day. Cached
+  // hits are free and never count against the limit.
+  const perAppDailyLimit = Math.max(0, Math.floor(Number(env.PER_APP_DAILY_LIMIT || 0)));
+  const dailyCounts = new Map(); // app -> { date: 'YYYY-MM-DD', used: n }
+  function checkDailyLimit(app) {
+    if (perAppDailyLimit <= 0) return true;
+    const today = new Date().toISOString().slice(0, 10);
+    const entry = dailyCounts.get(app);
+    if (!entry || entry.date !== today) {
+      dailyCounts.set(app, { date: today, used: 1 });
+      return true;
+    }
+    if (entry.used >= perAppDailyLimit) return false;
+    entry.used += 1;
+    return true;
+  }
+  function dailyUsage() {
+    return Object.fromEntries(dailyCounts.entries());
+  }
+
+  function checkAuth(req, url) {
     if (!gatewayApiKey) return true;
     const auth = req.headers.authorization || '';
-    return auth === `Bearer ${gatewayApiKey}`;
+    if (auth === `Bearer ${gatewayApiKey}`) return true;
+    // Dashboard convenience: ?key=... lets a browser open GET / and /status
+    // without setting an Authorization header. Only for the local dashboard.
+    return url?.searchParams?.get('key') === gatewayApiKey;
   }
 
   // Record a failed upstream attempt so /status failed counts are real.
@@ -137,8 +197,13 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
         });
       }
 
-      if (!checkAuth(req)) {
+      if (!checkAuth(req, url)) {
         return sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+      }
+
+      if (method === 'GET' && url.pathname === '/') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(DASHBOARD_HTML);
       }
 
       if (method === 'GET' && url.pathname === '/status') {
@@ -150,6 +215,8 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
           profiles: Object.keys(TASK_PROFILES),
           cache: cache.stats(),
           usageByApp: usageLogger.summary(),
+          perAppDailyLimit,
+          dailyUsage: dailyUsage(),
           providers: router.getStatus(),
         });
       }
@@ -187,12 +254,16 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
           messages.push({ role: 'user', content: body.prompt });
         }
 
+        // Sampling params are forwarded; tools are not (this endpoint
+        // returns plain text/JSON, it has nowhere to put tool calls).
+        const extra = sanitizeExtra({ ...body, tools: undefined, tool_choice: undefined });
         const cacheKey = cache.makeKey({
           task,
           messages,
           json: requireJson,
           temperature: body.temperature,
           maxTokens: body.maxTokens,
+          extra,
         });
 
         if (cacheTtlSec > 0) {
@@ -211,6 +282,10 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
           }
         }
 
+        if (!checkDailyLimit(app)) {
+          return sendJson(res, 429, { ok: false, error: `Per-app daily limit reached (${perAppDailyLimit} upstream calls/day for app "${app}")` });
+        }
+
         let result;
         try {
           result = await router.complete({
@@ -219,6 +294,7 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
             temperature: body.temperature,
             maxTokens: body.maxTokens,
             requireJson,
+            extra,
           });
         } catch (err) {
           recordFailure({
@@ -273,6 +349,13 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
         }
 
         const requireJson = body.response_format?.type === 'json_object';
+        const extra = sanitizeExtra(body);
+
+        if (body.stream && !checkDailyLimit(app)) {
+          return sendJson(res, 429, {
+            error: { message: `Per-app daily limit reached (${perAppDailyLimit} upstream calls/day for app "${app}")`, type: 'rate_limit_error' },
+          });
+        }
 
         // Streaming (SSE). Failover happens before the first chunk; once
         // streaming has started the response belongs to that provider.
@@ -292,6 +375,7 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
               maxTokens: body.max_tokens,
               requireJson,
               responseFormat: body.response_format || null,
+              extra,
             })) {
               if (event.type === 'chunk') {
                 if (!started) {
@@ -340,12 +424,22 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
             });
           }
 
+          if (doneMeta?.toolCalls) {
+            const toolChunk = {
+              id: completionId,
+              object: 'chat.completion.chunk',
+              created,
+              model: streamModel,
+              choices: [{ index: 0, delta: { tool_calls: doneMeta.toolCalls }, finish_reason: null }],
+            };
+            res.write(`data: ${JSON.stringify(toolChunk)}\n\n`);
+          }
           const finishChunk = {
             id: completionId,
             object: 'chat.completion.chunk',
             created,
             model: streamModel,
-            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            choices: [{ index: 0, delta: {}, finish_reason: doneMeta?.toolCalls ? 'tool_calls' : 'stop' }],
           };
           res.write(`data: ${JSON.stringify(finishChunk)}\n\n`);
           res.write('data: [DONE]\n\n');
@@ -370,6 +464,7 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
           json: requireJson,
           temperature: body.temperature,
           maxTokens: body.max_tokens,
+          extra,
         });
 
         if (defaultCacheTtlSec > 0) {
@@ -399,6 +494,12 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
           }
         }
 
+        if (!checkDailyLimit(app)) {
+          return sendJson(res, 429, {
+            error: { message: `Per-app daily limit reached (${perAppDailyLimit} upstream calls/day for app "${app}")`, type: 'rate_limit_error' },
+          });
+        }
+
         let result;
         try {
           result = await router.complete({
@@ -408,6 +509,7 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
             maxTokens: body.max_tokens,
             requireJson,
             responseFormat: body.response_format || null,
+            extra,
           });
         } catch (err) {
           recordFailure({
@@ -467,7 +569,7 @@ export function createGatewayServer({ env = process.env, fetchImpl = fetch } = {
     }
   });
 
-  return { server, router, cache, usageLogger };
+  return { server, router, cache, usageLogger, providers, perAppDailyLimit };
 }
 
 // Direct CLI entrypoint
@@ -475,8 +577,27 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv
 if (isMain) {
   const host = process.env.HOST || '127.0.0.1';
   const port = Number(process.env.PORT || 3400);
-  const { server } = createGatewayServer();
+  const { server, providers } = createGatewayServer();
+  const enabled = Object.values(providers).filter((p) => p.enabled);
+  console.log(`[free-ai-gateway] enabled providers (${enabled.length}): ${enabled.map((p) => p.id).join(', ') || 'none'}`);
+  if (enabled.length === 0) {
+    console.warn('[free-ai-gateway] WARNING: no providers enabled — add keys to gateway.env (see gateway.env.example) or set ENABLE_KEYLESS_PROVIDERS=true.');
+  }
+  if (host !== '127.0.0.1' && host !== '::1' && host !== 'localhost' && !process.env.GATEWAY_API_KEY) {
+    console.warn('[free-ai-gateway] WARNING: listening on a non-loopback host without GATEWAY_API_KEY — anyone who can reach it can use your keys. Set GATEWAY_API_KEY or bind to 127.0.0.1.');
+  }
   server.listen(port, host, () => {
     console.log(`[free-ai-gateway] listening on http://${host}:${port}`);
   });
+  // Graceful shutdown (systemd sends SIGTERM on stop/restart).
+  let shuttingDown = false;
+  const shutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[free-ai-gateway] ${signal} received, shutting down…`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(1), 5000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }

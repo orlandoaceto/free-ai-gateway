@@ -21,6 +21,9 @@ export class ResponseCache {
       json: Boolean(payload.json),
       temperature: payload.temperature ?? null,
       maxTokens: payload.maxTokens ?? null,
+      // Extra params (top_p, stop, tools, ...) change the answer, so they
+      // are part of the cache key too.
+      extra: payload.extra ?? null,
     });
     return crypto.createHash('sha256').update(normalized).digest('hex');
   }
@@ -68,16 +71,39 @@ export class ResponseCache {
 }
 
 export class UsageLogger {
-  constructor(dataDir) {
+  constructor(dataDir, { maxFileBytes = 5 * 1024 * 1024 } = {}) {
     this.dataDir = dataDir || '';
     this.filePath = dataDir ? path.join(dataDir, 'usage.jsonl') : '';
+    this.maxFileBytes = maxFileBytes;
     this.byApp = new Map();
     if (this.dataDir) {
       fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+      this._loadExisting();
     }
   }
 
-  record(entry) {
+  // Restore per-app totals from previous runs so /status does not reset
+  // to empty on every restart. Malformed lines are skipped.
+  _loadExisting() {
+    let text;
+    try {
+      text = fs.readFileSync(this.filePath, 'utf8');
+    } catch {
+      return;
+    }
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      this._accumulate(entry);
+    }
+  }
+
+  _accumulate(entry) {
     const app = entry.app || 'unknown';
     const current = this.byApp.get(app) || {
       requests: 0,
@@ -92,8 +118,27 @@ export class UsageLogger {
     current.promptTokens += entry.usage?.prompt_tokens || 0;
     current.completionTokens += entry.usage?.completion_tokens || 0;
     this.byApp.set(app, current);
+  }
+
+  // Rotate usage.jsonl once it grows past maxFileBytes so it never grows
+  // without bound. The old file is kept as usage-<timestamp>.jsonl.
+  _maybeRotate() {
+    if (!this.filePath) return;
+    try {
+      const size = fs.statSync(this.filePath).size;
+      if (size < this.maxFileBytes) return;
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      fs.renameSync(this.filePath, path.join(this.dataDir, `usage-${stamp}.jsonl`));
+    } catch {
+      // Missing file or rename race: appending below will recreate it.
+    }
+  }
+
+  record(entry) {
+    this._accumulate(entry);
 
     if (this.filePath) {
+      this._maybeRotate();
       const line = JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n';
       fs.appendFile(this.filePath, line, { mode: 0o600 }, () => {});
     }
