@@ -12,7 +12,10 @@ Point all your apps (web backends, bots, cron jobs, scripts, prototypes) at one 
 - **Failover budget:** stops after 90 seconds or 6 attempts by default (`FAILOVER_TOTAL_TIMEOUT_MS`, `FAILOVER_MAX_ATTEMPTS`), so a request fails fast instead of walking every route. A `404` (model not found) cools that route down for 1 hour; a `401`/`403` (bad key) disables that provider for the rest of the run and shows up as `disabled` / `authFailed` in `/status`.
 - **Streaming:** `POST /v1/chat/completions` supports `stream: true` (SSE, OpenAI-style chunks, `[DONE]` at the end). Failover happens before the first chunk is sent; once streaming has started, the response stays with that provider.
 - **Task profiles:** `fast`, `smart`, `json`, `long`, `auto` (or explicit `provider:model`).
-- **Built-in TTL cache + per-app stats:** logs usage by `app` / `X-App` to `~/ai-gateway-data/usage.jsonl`. Identical non-streaming requests are cached on both `POST /v1/complete` and `POST /v1/chat/completions`, and failed calls are counted in `/status`.
+- **Built-in TTL cache + per-app stats:** logs usage by `app` / `X-App` to `~/ai-gateway-data/usage.jsonl`. Identical non-streaming requests are cached on both `POST /v1/complete` and `POST /v1/chat/completions`, and failed calls are counted in `/status`. Usage totals are restored from `usage.jsonl` on startup, and the file rotates to `usage-<timestamp>.jsonl` once it passes 5 MB.
+- **OpenAI passthrough:** `top_p`, `stop`, `presence_penalty`, `frequency_penalty`, `seed`, `logprobs`, and (on chat completions) `tools` / `tool_choice` are forwarded to the upstream provider. Invalid values are dropped. `/v1/complete` forwards the sampling params, not tools.
+- **Per-app daily limit (opt-in):** set `PER_APP_DAILY_LIMIT` (e.g. `200`) to cap upstream calls per app per UTC day. Cached hits never count. Exceeding it returns HTTP 429.
+- **Status dashboard:** open `http://127.0.0.1:3400/` in a browser for providers, cache hit rate, and usage by app. If `GATEWAY_API_KEY` is set, add `?key=...` to the URL.
 - **Two APIs:** ergonomic `POST /v1/complete` and OpenAI-compatible `POST /v1/chat/completions`.
 - **Provider health check:** `npm run check-providers` sends a tiny prompt to the first route of each enabled provider and reports which ones actually work (see below).
 
@@ -46,7 +49,9 @@ After adding keys, verify each provider/model actually responds before relying o
 npm run check-providers
 ```
 
-It prints a table like `provider | model | status | latency | error` and exits non-zero if no provider works. It never prints keys.
+It prints a table like `provider | model | status | latency | error` and exits non-zero if no provider works. It never prints keys. The probe uses `max_tokens: 100` because reasoning models spend their first tokens thinking (e.g. 26 reasoning tokens for a "Say ok" reply) — a 5-token probe returns empty content even when the provider works. If a reply has reasoning content but no text, the error column says so, with the reasoning token count.
+
+**Verified live 2026-12-11:** Requesty's `nvidia/nemotron-3-ultra-550b-a55b` returns HTTP 403 `{"origin":"provider","message":"Forbidden"}` while the same key works with `google/gemma-4-31b-it`, so Requesty routes now use Gemma. Kilo's `baidu/ernie-5.5-flash-preview:free` returns 404 (that ID does not exist; the bare ID is a paid model requiring sign-in), while `kilo-auto/free` works anonymously, so the Baidu routes were removed. Gemini / OpenRouter / OVH returned 429 in the same check — rate/quota, not a code problem.
 
 ## Optional: let Claude Code collect the keys for you
 
@@ -94,8 +99,9 @@ Help me fill in gateway.env with free-tier API keys for this gateway.
 
 | Endpoint | Purpose |
 |---|---|
+| `GET /` | Status dashboard (HTML) |
 | `GET /health` | Liveness + enabled provider list |
-| `GET /status` | Providers, cooldowns, cache hit rate, per-app usage |
+| `GET /status` | Providers, cooldowns, cache hit rate, per-app usage, daily limit |
 | `GET /v1/models` | OpenAI-compatible list of task profiles |
 | `POST /v1/complete` | Simple prompt/JSON endpoint with caching |
 | `POST /v1/chat/completions` | OpenAI SDK drop-in (`baseURL: "http://127.0.0.1:3400/v1"`) |
@@ -187,6 +193,25 @@ const stream = await ai.chat.completions.create({
 for await (const chunk of stream) {
   process.stdout.write(chunk.choices[0]?.delta?.content || '');
 }
+```
+
+### 7. Function calling (Node)
+```js
+const reply = await ai.chat.completions.create({
+  model: 'fast',
+  messages: [{ role: 'user', content: "What's the weather in Recife?" }],
+  tools: [{
+    type: 'function',
+    function: {
+      name: 'get_weather',
+      description: 'Get the current weather for a city',
+      parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] },
+    },
+  }],
+  tool_choice: 'auto',
+});
+console.log(reply.choices[0].message.tool_calls);
+// Streaming works too: tool calls arrive in a final chunk with finish_reason "tool_calls".
 ```
 
 ## License

@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createGatewayServer, loadEnvFile } from '../src/server.js';
-import { extractJson } from '../src/router.js';
+import { extractJson, sanitizeExtra } from '../src/router.js';
+import { UsageLogger } from '../src/cache.js';
 import { buildProviders } from '../src/providers.js';
 
 function makeMockResponse(status, body, headers = {}) {
@@ -475,5 +476,221 @@ test('loadEnvFile loads gateway.env without overwriting set vars', () => {
     assert.equal(env.EMPTY, '');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('providers no longer use the forbidden Requesty model or dead Kilo model', async () => {
+  const { TASK_PROFILES } = await import('../src/providers.js');
+  const all = Object.values(TASK_PROFILES).flat();
+  assert.equal(all.filter((r) => r.provider === 'requesty' && r.model === 'nvidia/nemotron-3-ultra-550b-a55b').length, 0);
+  assert.equal(all.filter((r) => r.provider === 'kilo' && r.model === 'baidu/ernie-5.5-flash-preview:free').length, 0);
+  assert.ok(all.some((r) => r.provider === 'requesty' && r.model === 'google/gemma-4-31b-it'));
+  assert.ok(all.some((r) => r.provider === 'kilo' && r.model === 'kilo-auto/free'));
+});
+
+test('sanitizeExtra forwards valid OpenAI params and drops invalid ones', () => {
+  const extra = sanitizeExtra({
+    top_p: 0.9,
+    stop: ['\n', 'END'],
+    presence_penalty: 0.5,
+    frequency_penalty: -0.5,
+    seed: 42,
+    logprobs: true,
+    top_logprobs: 3,
+    tools: [{ type: 'function', function: { name: 'get_weather', parameters: {} } }],
+    tool_choice: 'auto',
+    model: 'should-be-ignored',
+  });
+  assert.deepEqual(extra, {
+    top_p: 0.9,
+    stop: ['\n', 'END'],
+    presence_penalty: 0.5,
+    frequency_penalty: -0.5,
+    seed: 42,
+    logprobs: true,
+    top_logprobs: 3,
+    tools: [{ type: 'function', function: { name: 'get_weather', parameters: {} } }],
+    tool_choice: 'auto',
+  });
+  assert.deepEqual(sanitizeExtra({ top_p: 2, presence_penalty: 99, seed: 1.5, stop: 42, tools: 'nope' }), {});
+  assert.deepEqual(sanitizeExtra(null), {});
+});
+
+test('chat completions forwards top_p/stop/tools to upstream and returns tool calls', async () => {
+  const upstreamBodies = [];
+  const toolReply = {
+    id: 'chatcmpl-tool',
+    object: 'chat.completion',
+    model: 'mock-model',
+    choices: [{
+      index: 0,
+      message: {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Recife"}' } }],
+      },
+      finish_reason: 'tool_calls',
+    }],
+    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+  };
+  const mockFetch = async (url, init) => {
+    upstreamBodies.push(JSON.parse(init.body));
+    return makeMockResponse(200, toolReply);
+  };
+  const srv = await startTestServer({
+    env: { GROQ_API_KEY: 'test-groq', ENABLE_KEYLESS_PROVIDERS: 'false' },
+    fetchImpl: mockFetch,
+  });
+  try {
+    const res = await fetch(`${srv.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'fast',
+        messages: [{ role: 'user', content: 'weather?' }],
+        top_p: 0.9,
+        stop: ['END'],
+        presence_penalty: 0.2,
+        seed: 7,
+        tools: [{ type: 'function', function: { name: 'get_weather', parameters: {} } }],
+        tool_choice: 'auto',
+        top_p_invalid: 5,
+      }),
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.choices[0].message.tool_calls[0].function.name, 'get_weather');
+    assert.equal(upstreamBodies.length, 1);
+    const sent = upstreamBodies[0];
+    assert.equal(sent.top_p, 0.9);
+    assert.deepEqual(sent.stop, ['END']);
+    assert.equal(sent.presence_penalty, 0.2);
+    assert.equal(sent.seed, 7);
+    assert.equal(sent.tools[0].function.name, 'get_weather');
+    assert.equal(sent.tool_choice, 'auto');
+    assert.equal(sent.top_p_invalid, undefined);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('UsageLogger restores totals from usage.jsonl and rotates oversized files', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-usage-'));
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'usage.jsonl'),
+      JSON.stringify({ ts: '2026-12-11T00:00:00.000Z', app: 'reports', task: 'fast', provider: 'groq', model: 'm', cached: false, ok: true, latencyMs: 10, usage: { prompt_tokens: 5, completion_tokens: 7 } }) + '\n' +
+      JSON.stringify({ ts: '2026-12-11T00:01:00.000Z', app: 'reports', task: 'fast', provider: 'groq', model: 'm', cached: true, ok: true, latencyMs: 0 }) + '\n' +
+      'not json at all\n' +
+      JSON.stringify({ ts: '2026-12-11T00:02:00.000Z', app: 'other', task: 'fast', provider: 'groq', model: 'm', cached: false, ok: false, latencyMs: 0 }) + '\n',
+      'utf8'
+    );
+    const logger = new UsageLogger(dir);
+    assert.deepEqual(logger.summary(), {
+      reports: { requests: 2, cached: 1, failed: 0, promptTokens: 5, completionTokens: 7 },
+      other: { requests: 1, cached: 0, failed: 1, promptTokens: 0, completionTokens: 0 },
+    });
+
+    // Rotation: tiny max size forces a rename on the next record.
+    const small = new UsageLogger(dir, { maxFileBytes: 10 });
+    small.record({ app: 'reports', task: 'fast', provider: 'groq', model: 'm', cached: false, ok: true, latencyMs: 1 });
+    const rotated = fs.readdirSync(dir).filter((f) => f.startsWith('usage-') && f.endsWith('.jsonl'));
+    assert.equal(rotated.length, 1);
+    assert.ok(fs.statSync(path.join(dir, 'usage.jsonl')).size < 500);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('per-app daily limit returns 429 for new calls but cached hits still work', async () => {
+  const mockFetch = async () => makeMockResponse(200, openaiReply('hello'));
+  const srv = await startTestServer({
+    env: {
+      GROQ_API_KEY: 'test-groq',
+      ENABLE_KEYLESS_PROVIDERS: 'false',
+      PER_APP_DAILY_LIMIT: '1',
+      DEFAULT_CACHE_TTL_SEC: '300',
+    },
+    fetchImpl: mockFetch,
+  });
+  try {
+    const post = (prompt) => fetch(`${srv.baseUrl}/v1/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ app: 'limited-app', task: 'fast', prompt }),
+    });
+    const r1 = await post('first prompt');
+    assert.equal(r1.status, 200);
+    const r2 = await post('a different prompt');
+    assert.equal(r2.status, 429);
+    const j2 = await r2.json();
+    assert.match(j2.error, /daily limit/i);
+    // Cached hit for the first prompt does not count against the limit.
+    const r3 = await post('first prompt');
+    assert.equal(r3.status, 200);
+    assert.equal((await r3.json()).cached, true);
+    const st = await (await fetch(`${srv.baseUrl}/status`)).json();
+    assert.equal(st.perAppDailyLimit, 1);
+    assert.equal(st.dailyUsage['limited-app'].used, 1);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('GET / returns the status dashboard HTML', async () => {
+  const mockFetch = async () => makeMockResponse(200, openaiReply('hi'));
+  const srv = await startTestServer({
+    env: { GROQ_API_KEY: 'test-groq', ENABLE_KEYLESS_PROVIDERS: 'false' },
+    fetchImpl: mockFetch,
+  });
+  try {
+    const res = await fetch(`${srv.baseUrl}/`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /text\/html/);
+    const html = await res.text();
+    assert.match(html, /free-ai-gateway/);
+    assert.match(html, /\/status/);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('streaming delivers tool calls in a final chunk with finish_reason tool_calls', async () => {
+  const toolChunk = (delta) => `data: ${JSON.stringify({
+    id: 'chatcmpl-test',
+    object: 'chat.completion.chunk',
+    model: 'mock-model',
+    choices: [{ index: 0, delta, finish_reason: null }],
+  })}\n\n`;
+  const mockFetch = async () => sseResponse([
+    toolChunk({ content: 'hi' }),
+    toolChunk({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'get_wea', arguments: '{"city":' } }] }),
+    toolChunk({ tool_calls: [{ index: 0, function: { name: 'ther', arguments: '"Recife"}' } }] }),
+    'data: [DONE]\n\n',
+  ]);
+  const srv = await startTestServer({
+    env: { GROQ_API_KEY: 'test-groq', ENABLE_KEYLESS_PROVIDERS: 'false' },
+    fetchImpl: mockFetch,
+  });
+  try {
+    const res = await fetch(`${srv.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'fast',
+        messages: [{ role: 'user', content: 'weather?' }],
+        stream: true,
+        tools: [{ type: 'function', function: { name: 'get_weather', parameters: {} } }],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.match(text, /get_weather/);
+    assert.match(text, /Recife/);
+    assert.match(text, /"finish_reason":"tool_calls"/);
+    assert.match(text, /\[DONE\]/);
+  } finally {
+    await srv.close();
   }
 });
