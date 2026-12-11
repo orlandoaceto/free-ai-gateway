@@ -1,5 +1,7 @@
 # free-ai-gateway
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT) [![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D%2020-green.svg)](https://nodejs.org/) [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](package.json) [![GitHub stars](https://img.shields.io/github/stars/orlandoaceto/free-ai-gateway.svg)](https://github.com/orlandoaceto/free-ai-gateway/stargazers)
+
 A zero-dependency, self-hosted **free-tier AI failover gateway** with an OpenAI-compatible API.
 Point all your apps (web backends, bots, cron jobs, scripts, prototypes) at one local endpoint. The gateway automatically rotates across free-tier providers on `429` / `5xx` / timeouts, caches identical prompts, and tracks usage per app. It listens on `127.0.0.1:3400` by default, so it's only reachable from the machine it runs on.
 
