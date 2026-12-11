@@ -1,8 +1,8 @@
 # free-ai-gateway
  
-A zero-dependency, self-hosted **free-tier AI failover gateway** for your VPS (`127.0.0.1:3400`).  
-Point all your apps (web backends, bots, cron jobs, scripts, prototypes) at one local endpoint. The gateway automatically rotates across free-tier providers on `429` / `5xx` / timeouts, caches identical prompts, and tracks usage per app.
- 
+A zero-dependency, self-hosted **free-tier AI failover gateway** with an OpenAI-compatible API.
+Point all your apps (web backends, bots, cron jobs, scripts, prototypes) at one local endpoint. The gateway automatically rotates across free-tier providers on `429` / `5xx` / timeouts, caches identical prompts, and tracks usage per app. It listens on `127.0.0.1:3400` by default, so it's only reachable from the machine it runs on.
+
 > **Disclaimer:** This project is not affiliated with or endorsed by any of the providers listed. Each provider's free tier has its own terms (rate limits, permitted use, account rules); you are responsible for complying with them. Use your own accounts only.
  
 ## Features
