@@ -7,7 +7,8 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "check-providers": "node scripts/check-providers.js"
   },
   "engines": {
     "node": ">=20.0.0"
