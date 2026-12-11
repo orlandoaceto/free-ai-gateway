@@ -75,7 +75,10 @@ sleep 1
 
 echo "==> Service status: $(systemctl --user is-active ai-gateway.service)"
 echo "==> Health check:"
-curl -s "http://$HOST:$PORT/health"
+if ! curl -fsS "http://$HOST:$PORT/health"; then
+  echo "Error: gateway health check failed (service may not be running — check with: systemctl --user status ai-gateway.service)" >&2
+  exit 1
+fi
 echo ""
 echo ""
 echo "Done! Check full provider status anytime with:"

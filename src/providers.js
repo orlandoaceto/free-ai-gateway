@@ -186,7 +186,6 @@ export const TASK_PROFILES = {
     { provider: 'openrouter', model: 'google/gemma-4-31b-it:free' },
     { provider: 'vercel', model: 'google/gemini-2.5-flash' },
     { provider: 'aihubmix', model: 'gemma-4-31b-it-free' },
-    { provider: 'nvidia', model: 'mistralai/mistral-large-4-1t-a52b' },
     { provider: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' },
     { provider: 'ovh', model: 'gpt-oss-120b' },
     { provider: 'ovh', model: 'Meta-Llama-3_3-70B-Instruct' },
